@@ -4,8 +4,7 @@ Starts and maintains AI-ready projects for the org: one conversation with your a
 org's templates and the plugins in the org's marketplaces (skills, agents, commands, hooks, instructions, MCP servers),
 for Claude Code and opencode (also inside T3 Code), offline, from our GitLab.
 
-Status: first version of the CLI and skill, tested against a local git server. See [docs/design.md](docs/design.md)
-and [docs/apm-evaluation.md](docs/apm-evaluation.md).
+Status: first version of the CLI and skill, tested against a local git server. See [docs/design.md](docs/design.md).
 
 ## Use
 
