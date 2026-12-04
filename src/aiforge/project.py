@@ -165,8 +165,9 @@ def new(cfg: Config, cat: Catalog, path: Path, template_id: str, package_ids: li
     result = Result(path=str(path), action="new", template=f"{t.id} {t.ref}", packages=[p.id for p in pkgs],
                     warnings=list(cat.warnings))
     result.changes = [f"template {t.id} {t.ref}", *_set_packages(path, cfg, pkgs)]
-    if not tools.is_repo(path):
-        tools.git(["init", "-q", "-b", "main"], path)
+    # The folder was empty, so it has no repo of its own: always start one, even inside another repo's tree
+    # (otherwise the setup would be committed to that outer repo).
+    tools.git(["init", "-q", "-b", "main"], path)
     _install(path, cfg)
     if commit:
         _commit(path, result)

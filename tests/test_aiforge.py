@@ -57,6 +57,21 @@ def test_new_project_is_set_up_for_both_harnesses_and_committed(forge: Forge):
     assert git(["status", "--porcelain"], path) == ""
 
 
+def test_new_inside_another_repo_gets_its_own_repo(forge: Forge):
+    outer = forge.tmp / "workspace"
+    outer.mkdir()
+    git(["init", "-q"], outer)
+    (outer / "README.md").write_text("# workspace\n")
+    git(["add", "-A"], outer)
+    git(["commit", "-qm", "init"], outer)
+    path = outer / "sales-report"
+    code, r = forge.run("new", str(path), "--template", "basic", "--json")
+    assert code == 0 and r["committed"], r
+    assert (path / ".git").is_dir()
+    assert git(["log", "--oneline"], path).count("\n") == 1
+    assert git(["log", "--oneline"], outer).count("\n") == 1, "nothing was committed to the outer repo"
+
+
 def test_new_refuses_a_folder_that_isnt_empty(forge: Forge, capsys):
     path = forge.tmp / "full"
     path.mkdir()

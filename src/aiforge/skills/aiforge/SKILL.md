@@ -18,7 +18,9 @@ result; show the person the parts that matter in plain words.
    expects to need, until the right template and packages are clear. One or two questions at a time. Don't list the
    whole catalog unless asked.
 3. **Propose:** the template and why; the packages (the template's recommended ones, the defaults, and any others
-   that fit) and why each; where the project will go (a new, empty folder); and the template's answers you'll give,
+   that fit) and why each; where the project will go (a new, empty folder: it gets its own git repo, so if the
+   current folder is already a project's repo, propose a folder next to it rather than inside it, and ask if
+   unsure); and the template's answers you'll give,
    such as `project_name` and `description` (write a real description: it becomes the project's instructions).
 4. **Wait for a clear yes.** Change the plan if they ask. Nothing is created before they agree.
 5. **Create it:**
