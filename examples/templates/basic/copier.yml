@@ -1,0 +1,14 @@
+_min_copier_version: "9.19"
+_answers_file: .copier-answers.yml
+# After creation these belong to the project (and to aiforge/APM for apm.yml): template updates leave them alone.
+_skip_if_exists:
+  - apm.yml
+  - .apm/instructions/project.instructions.md
+
+project_name:
+  type: str
+  help: The project's name
+description:
+  type: str
+  help: What the project is for. It becomes the agent's instructions for this project.
+  default: ""

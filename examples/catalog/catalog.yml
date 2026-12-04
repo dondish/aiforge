@@ -1,0 +1,21 @@
+# The org's catalog: the templates and agent packages aiforge offers, and the version of each to use.
+version: 1
+templates:
+  - id: basic
+    name: Basic project
+    description: Any project. A README, the project's instructions, the org basics.
+    git: https://gitlab.internal/ai/templates/basic.git
+    ref: v1.0.0
+    packages: [org-basics]
+packages:
+  - id: org-basics
+    name: Org basics
+    description: Org coding standards, a reviewer agent, a review command.
+    git: https://gitlab.internal/ai/packages/org-basics.git
+    ref: v1.0.0
+    default: true
+  - id: data-tools
+    name: Data tools
+    description: Querying the org's data warehouse (MCP server and a skill).
+    git: https://gitlab.internal/ai/packages/data-tools.git
+    ref: v1.0.0

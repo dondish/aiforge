@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from aiforge import catalog
+from aiforge.errors import AiforgeError
+
+from .conftest import EXAMPLES, Forge, git
+
+
+def read(p: Path) -> str:
+    return p.read_text(encoding="utf-8")
+
+
+def make(forge: Forge, *extra: str) -> Path:
+    path = forge.tmp / "projects" / "sales-report"
+    code, r = forge.run("new", str(path), "--template", "basic", "--data", "description=Analyses monthly sales data.",
+                        *extra, "--json")
+    assert code == 0, r
+    return path
+
+
+def test_catalog_lists_templates_and_packages(forge: Forge):
+    code, cat = forge.run("catalog", "--json")
+    assert code == 0
+    assert [t["id"] for t in cat["templates"]] == ["basic"]
+    assert cat["templates"][0]["packages"] == ["org-basics"]
+    assert {p["id"]: p["default"] for p in cat["packages"]} == {"org-basics": True, "data-tools": False}
+    assert cat["stale"] is False
+
+
+def test_new_project_is_set_up_for_both_harnesses_and_committed(forge: Forge):
+    path = make(forge)
+    # The template's files, with the answers.
+    assert "# sales-report" in read(path / "README.md")
+    assert "Analyses monthly sales data." in read(path / ".apm" / "instructions" / "project.instructions.md")
+    assert yaml.safe_load(read(path / ".copier-answers.yml"))["_commit"] == "v1.0.0"
+    # The default package, for Claude Code and opencode.
+    for f in [".claude/skills/hello/SKILL.md", ".claude/agents/reviewer.md", ".claude/commands/review.md",
+              ".agents/skills/hello/SKILL.md", ".opencode/agents/reviewer.md", ".opencode/commands/review.md"]:
+        assert (path / f).is_file(), f
+    # Instructions: the project's and the package's, in AGENTS.md; CLAUDE.md imports it.
+    agents = read(path / "AGENTS.md")
+    assert "Analyses monthly sales data." in agents and "Keep functions short." in agents
+    assert "@AGENTS.md" in read(path / "CLAUDE.md")
+    apm = yaml.safe_load(read(path / "apm.yml"))
+    assert apm["targets"] == ["claude", "opencode"]
+    assert [d["ref"] for d in apm["dependencies"]["apm"]] == ["v1.0.0"]
+    assert "* text=auto eol=lf" in read(path / ".gitattributes")
+    # One commit, nothing left over.
+    assert git(["log", "--oneline"], path).count("\n") == 1
+    assert git(["status", "--porcelain"], path) == ""
+
+
+def test_new_refuses_a_folder_that_isnt_empty(forge: Forge, capsys):
+    path = forge.tmp / "full"
+    path.mkdir()
+    (path / "x.txt").write_text("x")
+    with pytest.raises(AiforgeError, match="isn't empty"):
+        forge.run("new", str(path), "--template", "basic")
+
+
+def test_a_fresh_clone_verifies_against_the_lock(forge: Forge):
+    """What a teammate, CI, or T3 Code's worktree gets: on Windows (autocrlf) too."""
+    path = make(forge)
+    clone = forge.tmp / "clone"
+    git(["clone", "-q", str(path), str(clone)], forge.tmp)
+    from aiforge import tools
+
+    out = tools.apm(["install", "--frozen", "--allow-insecure"], clone)
+    assert "verified" in out.lower()
+    assert git(["status", "--porcelain"], clone) == ""
+
+
+def test_add_and_remove_a_package(forge: Forge):
+    path = make(forge)
+    code, r = forge.run("add", "data-tools", "--path", str(path), "--json")
+    assert code == 0 and r["changes"] == ["added data-tools v1.0.0"]
+    assert (path / ".claude/skills/query-data/SKILL.md").is_file()
+    assert (path / ".agents/skills/query-data/SKILL.md").is_file()
+    assert "warehouse" in json.loads(read(path / ".mcp.json"))["mcpServers"]
+    oc = json.loads(read(path / "opencode.json"))
+    assert oc["mcp"]["warehouse"]["headers"]["Authorization"] == "Bearer {env:WAREHOUSE_TOKEN}"
+
+    code, r = forge.run("remove", "data-tools", "--path", str(path), "--json")
+    assert code == 0 and r["changes"] == ["removed data-tools"]
+    assert not (path / ".claude/skills/query-data").exists()
+    assert not (path / ".agents/skills/query-data").exists()
+
+
+def test_new_with_extra_packages(forge: Forge):
+    path = make(forge, "--package", "data-tools")
+    deps = yaml.safe_load(read(path / "apm.yml"))["dependencies"]["apm"]
+    assert len(deps) == 2
+    assert (path / ".claude/skills/query-data/SKILL.md").is_file()
+
+
+def test_update_brings_template_and_packages_to_the_catalogs_versions(forge: Forge):
+    path = make(forge)
+    # The person edits the project's own instructions and commits.
+    instr = path / ".apm" / "instructions" / "project.instructions.md"
+    instr.write_text(read(instr) + "\nData is in data/sales/.\n", encoding="utf-8")
+    git(["commit", "-qam", "my notes"], path)
+
+    # New releases: the template's README, and the package (a changed skill, a removed command).
+    def readme_v11(d: Path) -> None:
+        f = d / "README.md.jinja"
+        f.write_text(read(f) + "\n## Getting help\n\nAsk in #ai.\n", encoding="utf-8")
+
+    def pkg_v11(d: Path) -> None:
+        (d / ".apm" / "prompts" / "review.prompt.md").unlink()
+        f = d / ".apm" / "skills" / "hello" / "SKILL.md"
+        f.write_text(read(f).replace("coding standards.", "coding standards (v1.1)."), encoding="utf-8")
+
+    forge.publish("ai/templates/basic", EXAMPLES / "templates" / "basic", "v1.1.0", readme_v11)
+    forge.publish("ai/packages/org-basics", EXAMPLES / "packages" / "org-basics", "v1.1.0", pkg_v11)
+    code, st = forge.run("status", "--path", str(path), "--json")
+    assert code == 0 and st["up_to_date"] is True, "the catalog still says v1.0.0"
+
+    forge.set_catalog({"basic": "v1.1.0", "org-basics": "v1.1.0"})
+    code, st = forge.run("status", "--path", str(path), "--json")
+    assert code == 3 and st["template"]["outdated"] and st["packages"][0]["latest"] == "v1.1.0"
+
+    code, dry = forge.run("update", "--path", str(path), "--dry-run", "--json")
+    assert code == 0 and dry["changes"] == ["template basic v1.0.0 -> v1.1.0", "package org-basics v1.0.0 -> v1.1.0"]
+    assert git(["status", "--porcelain"], path) == "", "a dry run changes nothing"
+
+    code, r = forge.run("update", "--path", str(path), "--json")
+    assert code == 0, r
+    assert "Ask in #ai." in read(path / "README.md")
+    assert "(v1.1)" in read(path / ".claude/skills/hello/SKILL.md")
+    assert not (path / ".claude/commands/review.md").exists()
+    assert not (path / ".opencode/commands/review.md").exists()
+    assert "Data is in data/sales/." in read(instr), "the project's own instructions are kept"
+    assert "Data is in data/sales/." in read(path / "AGENTS.md")
+    assert yaml.safe_load(read(path / ".copier-answers.yml"))["_commit"] == "v1.1.0"
+    assert r["files"], "left uncommitted for review"
+    git(["add", "-A"], path)
+    git(["commit", "-qm", "update"], path)
+    code, st = forge.run("status", "--path", str(path), "--json")
+    assert code == 0 and st["up_to_date"]
+
+
+def test_update_of_the_template_needs_a_clean_tree(forge: Forge):
+    path = make(forge)
+    forge.publish("ai/templates/basic", EXAMPLES / "templates" / "basic", "v1.1.0")
+    forge.set_catalog({"basic": "v1.1.0"})
+    (path / "notes.txt").write_text("wip")
+    with pytest.raises(AiforgeError, match="uncommitted"):
+        forge.run("update", "--path", str(path))
+
+
+def test_init_sets_up_an_existing_repo_without_touching_its_files(forge: Forge):
+    path = forge.tmp / "existing"
+    path.mkdir()
+    (path / "README.md").write_text("# My existing project\n")
+    git(["init", "-q"], path)
+    git(["add", "-A"], path)
+    git(["commit", "-qm", "init"], path)
+    code, r = forge.run("init", str(path), "--template", "basic", "--data", "description=Existing.", "--json")
+    assert code == 0, r
+    assert read(path / "README.md") == "# My existing project\n"
+    assert (path / ".claude/skills/hello/SKILL.md").is_file()
+    assert (path / ".copier-answers.yml").is_file()
+    assert r["committed"] is False and r["files"]
+
+
+def test_the_cached_catalog_is_used_when_the_server_is_down(forge: Forge):
+    forge.run("catalog", "--json")
+    forge.server.stop()
+    code, cat = forge.run("catalog", "--json")
+    assert code == 0 and cat["stale"] is True and [t["id"] for t in cat["templates"]] == ["basic"]
+
+
+def test_install_skill(forge: Forge):
+    code, r = forge.run("install-skill", "--json")
+    assert code == 0
+    skill = forge.tmp / "claude" / "skills" / "aiforge" / "SKILL.md"
+    assert skill.is_file() and "name: aiforge" in read(skill)
+
+
+def test_catalog_validation():
+    with pytest.raises(AiforgeError, match="unknown package"):
+        catalog.parse("templates: [{id: a, git: g, ref: r, packages: [nope]}]", "c")
+    with pytest.raises(AiforgeError, match="listed twice"):
+        catalog.parse("packages: [{id: a, git: g, ref: r}, {id: a, git: h, ref: r}]", "c")
+    with pytest.raises(AiforgeError, match="`ref`"):
+        catalog.parse("packages: [{id: a, git: g}]", "c")
+    assert catalog.same_repo("https://h/a/b.git", "https://h/a/b/")
