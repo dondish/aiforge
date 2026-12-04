@@ -25,13 +25,15 @@ def make(forge: Forge, *extra: str) -> Path:
     return path
 
 
-def test_catalog_lists_templates_and_packages(forge: Forge):
+def test_catalog_lists_templates_marketplaces_and_their_plugins(forge: Forge):
     code, cat = forge.run("catalog", "--json")
     assert code == 0
     assert [t["id"] for t in cat["templates"]] == ["basic"]
-    assert cat["templates"][0]["packages"] == ["org-basics"]
-    assert {p["id"]: p["default"] for p in cat["packages"]} == {"org-basics": True, "data-tools": False}
-    assert cat["stale"] is False
+    assert cat["templates"][0]["plugins"] == ["org-basics@org"]
+    assert [m["id"] for m in cat["marketplaces"]] == ["org"]
+    assert {p["id"]: p["default"] for p in cat["plugins"]} == {
+        "org-basics@org": True, "data-tools@org": False, "release-checks@org": False}
+    assert cat["stale"] is False and cat["warnings"] == []
 
 
 def test_new_project_is_set_up_for_both_harnesses_and_committed(forge: Forge):
@@ -40,17 +42,21 @@ def test_new_project_is_set_up_for_both_harnesses_and_committed(forge: Forge):
     assert "# sales-report" in read(path / "README.md")
     assert "Analyses monthly sales data." in read(path / ".apm" / "instructions" / "project.instructions.md")
     assert yaml.safe_load(read(path / ".copier-answers.yml"))["_commit"] == "v1.0.0"
-    # The default package, for Claude Code and opencode.
+    # The default plugin, as files for Claude Code and opencode.
     for f in [".claude/skills/hello/SKILL.md", ".claude/agents/reviewer.md", ".claude/commands/review.md",
               ".agents/skills/hello/SKILL.md", ".opencode/agents/reviewer.md", ".opencode/commands/review.md"]:
         assert (path / f).is_file(), f
-    # Instructions: the project's and the package's, in AGENTS.md; CLAUDE.md imports it.
+    # Not as a Claude Code plugin (T3 Code's worktrees may not load those).
+    assert not (path / ".agents" / "plugins").exists()
+    assert "enabledPlugins" not in read(path / ".claude" / "settings.json") if (path / ".claude" / "settings.json").exists() else True
+    # Instructions: the project's and the plugin's (.apm/instructions), in AGENTS.md; CLAUDE.md imports it.
     agents = read(path / "AGENTS.md")
     assert "Analyses monthly sales data." in agents and "Keep functions short." in agents
     assert "@AGENTS.md" in read(path / "CLAUDE.md")
     apm = yaml.safe_load(read(path / "apm.yml"))
     assert apm["targets"] == ["claude", "opencode"]
-    assert [d["ref"] for d in apm["dependencies"]["apm"]] == ["v1.0.0"]
+    assert [(d["path"], d["ref"], d["skills"]) for d in apm["dependencies"]["apm"]] == [
+        ("plugins/org-basics", "v1.0.0", ["*"])]
     assert "* text=auto eol=lf" in read(path / ".gitattributes")
     # One commit, nothing left over.
     assert git(["log", "--oneline"], path).count("\n") == 1
@@ -92,10 +98,10 @@ def test_a_fresh_clone_verifies_against_the_lock(forge: Forge):
     assert git(["status", "--porcelain"], clone) == ""
 
 
-def test_add_and_remove_a_package(forge: Forge):
+def test_add_and_remove_a_plugin(forge: Forge):
     path = make(forge)
-    code, r = forge.run("add", "data-tools", "--path", str(path), "--json")
-    assert code == 0 and r["changes"] == ["added data-tools v1.0.0"]
+    code, r = forge.run("add", "data-tools@org", "--path", str(path), "--json")
+    assert code == 0 and r["changes"] == ["added data-tools@org v1.0.0"]
     assert (path / ".claude/skills/query-data/SKILL.md").is_file()
     assert (path / ".agents/skills/query-data/SKILL.md").is_file()
     assert "warehouse" in json.loads(read(path / ".mcp.json"))["mcpServers"]
@@ -103,46 +109,46 @@ def test_add_and_remove_a_package(forge: Forge):
     assert oc["mcp"]["warehouse"]["headers"]["Authorization"] == "Bearer {env:WAREHOUSE_TOKEN}"
 
     code, r = forge.run("remove", "data-tools", "--path", str(path), "--json")
-    assert code == 0 and r["changes"] == ["removed data-tools"]
+    assert code == 0 and r["changes"] == ["removed data-tools@org"]
     assert not (path / ".claude/skills/query-data").exists()
     assert not (path / ".agents/skills/query-data").exists()
 
 
-def test_new_with_extra_packages(forge: Forge):
-    path = make(forge, "--package", "data-tools")
+def test_new_with_extra_plugins(forge: Forge):
+    path = make(forge, "--plugin", "data-tools@org")
     deps = yaml.safe_load(read(path / "apm.yml"))["dependencies"]["apm"]
     assert len(deps) == 2
     assert (path / ".claude/skills/query-data/SKILL.md").is_file()
 
 
-def test_update_brings_template_and_packages_to_the_catalogs_versions(forge: Forge):
+def test_update_brings_template_and_plugins_to_the_catalogs_versions(forge: Forge):
     path = make(forge)
     # The person edits the project's own instructions and commits.
     instr = path / ".apm" / "instructions" / "project.instructions.md"
     instr.write_text(read(instr) + "\nData is in data/sales/.\n", encoding="utf-8")
     git(["commit", "-qam", "my notes"], path)
 
-    # New releases: the template's README, and the package (a changed skill, a removed command).
+    # New releases: the template's README, and the marketplace (a changed skill, a removed command).
     def readme_v11(d: Path) -> None:
         f = d / "README.md.jinja"
         f.write_text(read(f) + "\n## Getting help\n\nAsk in #ai.\n", encoding="utf-8")
 
-    def pkg_v11(d: Path) -> None:
-        (d / ".apm" / "prompts" / "review.prompt.md").unlink()
-        f = d / ".apm" / "skills" / "hello" / "SKILL.md"
+    def marketplace_v11(d: Path) -> None:
+        (d / "plugins" / "org-basics" / "commands" / "review.md").unlink()
+        f = d / "plugins" / "org-basics" / "skills" / "hello" / "SKILL.md"
         f.write_text(read(f).replace("coding standards.", "coding standards (v1.1)."), encoding="utf-8")
 
     forge.publish("ai/templates/basic", EXAMPLES / "templates" / "basic", "v1.1.0", readme_v11)
-    forge.publish("ai/packages/org-basics", EXAMPLES / "packages" / "org-basics", "v1.1.0", pkg_v11)
+    forge.publish("ai/marketplace", EXAMPLES / "marketplace", "v1.1.0", marketplace_v11)
     code, st = forge.run("status", "--path", str(path), "--json")
     assert code == 0 and st["up_to_date"] is True, "the catalog still says v1.0.0"
 
-    forge.set_catalog({"basic": "v1.1.0", "org-basics": "v1.1.0"})
+    forge.set_catalog({"basic": "v1.1.0", "org": "v1.1.0"})
     code, st = forge.run("status", "--path", str(path), "--json")
-    assert code == 3 and st["template"]["outdated"] and st["packages"][0]["latest"] == "v1.1.0"
+    assert code == 3 and st["template"]["outdated"] and st["plugins"][0]["latest"] == "v1.1.0"
 
     code, dry = forge.run("update", "--path", str(path), "--dry-run", "--json")
-    assert code == 0 and dry["changes"] == ["template basic v1.0.0 -> v1.1.0", "package org-basics v1.0.0 -> v1.1.0"]
+    assert code == 0 and dry["changes"] == ["template basic v1.0.0 -> v1.1.0", "plugin org-basics@org v1.0.0 -> v1.1.0"]
     assert git(["status", "--porcelain"], path) == "", "a dry run changes nothing"
 
     code, r = forge.run("update", "--path", str(path), "--json")
@@ -199,11 +205,45 @@ def test_install_skill(forge: Forge):
     assert skill.is_file() and "name: aiforge" in read(skill)
 
 
+def test_a_plugin_without_skills_is_installed_as_a_claude_code_plugin_with_a_warning(forge: Forge):
+    path = make(forge)
+    code, r = forge.run("add", "release-checks", "--path", str(path), "--json")
+    assert code == 0, r
+    assert any("no skills" in w for w in r["warnings"]), r["warnings"]
+    assert "skills" not in yaml.safe_load(read(path / "apm.yml"))["dependencies"]["apm"][1]
+    assert (path / ".opencode/agents/release-manager.md").is_file()
+    assert "release-checks@" in read(path / ".claude/settings.json")
+
+
 def test_catalog_validation():
-    with pytest.raises(AiforgeError, match="unknown package"):
-        catalog.parse("templates: [{id: a, git: g, ref: r, packages: [nope]}]", "c")
+    with pytest.raises(AiforgeError, match="unknown marketplace"):
+        catalog.parse("templates: [{id: a, git: g, ref: r, plugins: [p@nope]}]", "c")
     with pytest.raises(AiforgeError, match="listed twice"):
-        catalog.parse("packages: [{id: a, git: g, ref: r}, {id: a, git: h, ref: r}]", "c")
+        catalog.parse("marketplaces: [{id: a, git: g, ref: r}, {id: a, git: h, ref: r}]", "c")
     with pytest.raises(AiforgeError, match="`ref`"):
-        catalog.parse("packages: [{id: a, git: g}]", "c")
+        catalog.parse("marketplaces: [{id: a, git: g}]", "c")
+    with pytest.raises(AiforgeError, match="plugin@marketplace"):
+        catalog.parse("defaults: [org-basics]", "c")
     assert catalog.same_repo("https://h/a/b.git", "https://h/a/b/")
+
+
+def test_reading_a_marketplace(tmp_path: Path):
+    root = tmp_path / "m"
+    (root / ".claude-plugin").mkdir(parents=True)
+    (root / "plugins" / "a" / "skills" / "s").mkdir(parents=True)
+    (root / "plugins" / "a" / "skills" / "s" / "SKILL.md").write_text("x")
+    (root / "b").mkdir()
+    (root / ".claude-plugin" / "marketplace.json").write_text(json.dumps({"name": "m", "metadata": {"pluginRoot": "./plugins"}, "plugins": [
+        {"name": "a", "source": "a", "description": "A"},
+        {"name": "b", "source": "./b"},
+        {"name": "ext", "source": {"source": "git-subdir", "url": "https://h/x/y.git", "path": "p/q", "ref": "v2"}},
+        {"name": "floating", "source": {"source": "url", "url": "https://h/x/z.git"}},
+        {"name": "npm", "source": {"source": "npm", "package": "@x/y"}},
+        {"name": "missing", "source": "./nope"},
+    ]}))
+    m = catalog.Marketplace(id="m", git="https://h/m.git", ref="v1")
+    plugins, warnings = catalog._read_marketplace(m, root)
+    got = {p.name: (p.git, p.path, p.ref, p.has_skills) for p in plugins}
+    assert got == {"a": ("https://h/m.git", "plugins/a", "v1", True), "b": ("https://h/m.git", "b", "v1", False),
+                   "ext": ("https://h/x/y.git", "p/q", "v2", None)}
+    assert len(warnings) == 3 and any("version isn't fixed" in w for w in warnings)

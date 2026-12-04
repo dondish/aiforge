@@ -1,4 +1,4 @@
-"""Creating, extending and updating a project: Copier for the template, APM for the agent packages."""
+"""Creating, extending and updating a project: Copier for the template, APM for the marketplaces' plugins."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import yaml
 
 from . import tools
-from .catalog import Catalog, Package, same_repo
+from .catalog import Catalog, Plugin, _norm_path, complete, same_repo
 from .config import Config
 from .errors import AiforgeError
 
@@ -24,9 +24,9 @@ class Result:
     path: str
     action: str
     template: str | None = None
-    packages: list[str] = field(default_factory=list)
+    plugins: list[str] = field(default_factory=list)
     changes: list[str] = field(default_factory=list)
-    """What changed, in words (versions, packages)."""
+    """What changed, in words (versions, plugins)."""
     files: list[str] = field(default_factory=list)
     """`git status --porcelain` lines afterwards."""
     committed: bool = False
@@ -51,7 +51,7 @@ def _read_apm(path: Path) -> dict:
 
 def _write_apm(path: Path, data: dict) -> None:
     text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True, default_flow_style=False)
-    (path / APM_FILE).write_text("# Agent packages for this project. Managed by aiforge: use `aiforge add/remove/update`.\n" + text,
+    (path / APM_FILE).write_text("# The org plugins in this project. Managed by aiforge: use `aiforge add/remove/update`.\n" + text,
                                  encoding="utf-8", newline="\n")
 
 
@@ -75,6 +75,12 @@ def _dep_url(entry: object) -> str | None:
     return None
 
 
+def _dep_path(entry: object) -> str | None:
+    if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+        return entry["path"]
+    return None
+
+
 def _dep_ref(entry: object) -> str | None:
     if isinstance(entry, dict):
         return entry.get("ref")
@@ -83,11 +89,30 @@ def _dep_ref(entry: object) -> str | None:
     return None
 
 
-def _entry(pkg: Package, cfg: Config) -> dict:
-    e: dict = {"git": pkg.git, "ref": pkg.ref}
-    if cfg.allow_insecure and pkg.git.startswith("http://"):
+def _entry(plugin: Plugin, cfg: Config) -> dict:
+    e: dict = {"git": plugin.git}
+    if plugin.path:
+        e["path"] = plugin.path
+    e["ref"] = plugin.ref
+    if plugin.has_skills:
+        # Selecting the skills makes APM write the plugin's files into the project (.claude/, .opencode/, ...)
+        # instead of registering it as a Claude Code plugin, which T3 Code's worktrees may not load.
+        e["skills"] = ["*"]
+    if cfg.allow_insecure and plugin.git.startswith("http://"):
         e["allow_insecure"] = True
     return e
+
+
+def _matches(entry: object, plugin: Plugin) -> bool:
+    url = _dep_url(entry)
+    return bool(url) and same_repo(url, plugin.git) and _norm_path(_dep_path(entry)) == _norm_path(plugin.path)
+
+
+def _native_warning(plugin: Plugin) -> str | None:
+    if plugin.native_manifest and not plugin.has_skills:
+        return (f"{plugin.id} has no skills, so for Claude Code it's installed as a Claude Code plugin rather than as "
+                "files: Claude Code asks to trust the folder first, and it may not load in git worktrees (T3 Code)")
+    return None
 
 
 def _ensure_project_files(path: Path, name: str) -> None:
@@ -107,20 +132,24 @@ def _ensure_project_files(path: Path, name: str) -> None:
     _write_apm(path, data)
 
 
-def _set_packages(path: Path, cfg: Config, add: list[Package], remove: list[Package] = ()) -> list[str]:
+def _set_plugins(path: Path, cfg: Config, add: list[Plugin], remove: list[Plugin] = (),
+                 warnings: list[str] | None = None) -> list[str]:
     data = _read_apm(path)
     deps = _deps(data)
     changes = []
-    for pkg in remove:
+    for plugin in remove:
         before = len(deps)
-        deps[:] = [d for d in deps if not (_dep_url(d) and same_repo(_dep_url(d), pkg.git))]
+        deps[:] = [d for d in deps if not _matches(d, plugin)]
         if len(deps) != before:
-            changes.append(f"removed {pkg.id}")
-    for pkg in add:
-        if any(_dep_url(d) and same_repo(_dep_url(d), pkg.git) for d in deps):
+            changes.append(f"removed {plugin.id}")
+    for plugin in add:
+        if any(_matches(d, plugin) for d in deps):
             continue
-        deps.append(_entry(pkg, cfg))
-        changes.append(f"added {pkg.id} {pkg.ref}")
+        deps.append(_entry(plugin, cfg))
+        changes.append(f"added {plugin.id} {plugin.ref}")
+        w = _native_warning(plugin)
+        if w and warnings is not None:
+            warnings.append(w)
     _write_apm(path, data)
     return changes
 
@@ -136,8 +165,22 @@ def _install(path: Path, cfg: Config, prune: bool = False) -> None:
     tools.apm(install, path)
 
 
-def _resolve(cat: Catalog, ids: list[str]) -> list[Package]:
-    return [cat.package(i) for i in dict.fromkeys(ids)]
+def _resolve(cat: Catalog, ids: list[str], suggested: list[str] = (), warnings: list[str] | None = None) -> list[Plugin]:
+    """The plugins for `ids` (which must exist) and `suggested` (the catalog's defaults and the template's: skipped
+    with a warning when a marketplace doesn't have them)."""
+    out: dict[str, Plugin] = {}
+    for i in suggested:
+        try:
+            p = cat.plugin(i)
+        except AiforgeError as e:
+            if warnings is not None:
+                warnings.append(f"skipped {i}: {e}")
+            continue
+        out.setdefault(p.id, p)
+    for i in ids:
+        p = cat.plugin(i)
+        out.setdefault(p.id, p)
+    return [complete(cat, p) for p in out.values()]
 
 
 def _commit(path: Path, result: Result) -> None:
@@ -152,19 +195,19 @@ def _commit(path: Path, result: Result) -> None:
 # --- commands ----------------------------------------------------------------------------------------------------
 
 
-def new(cfg: Config, cat: Catalog, path: Path, template_id: str, package_ids: list[str], data: dict,
+def new(cfg: Config, cat: Catalog, path: Path, template_id: str, plugin_ids: list[str], data: dict,
         commit: bool = True) -> Result:
     if path.exists() and any(path.iterdir()):
         raise AiforgeError(f"{path} already exists and isn't empty: use `aiforge init` to set up an existing folder")
     t = cat.template(template_id)
-    pkgs = _resolve(cat, [*t.packages, *(p.id for p in cat.packages if p.default), *package_ids])
+    result = Result(path=str(path), action="new", template=f"{t.id} {t.ref}", warnings=list(cat.warnings))
+    plugins = _resolve(cat, plugin_ids, [*t.plugins, *cat.defaults], result.warnings)
     data = {"project_name": path.name, **data}
     path.mkdir(parents=True, exist_ok=True)
     tools.copier_copy(t.git, path, data, t.ref)
     _ensure_project_files(path, str(data["project_name"]))
-    result = Result(path=str(path), action="new", template=f"{t.id} {t.ref}", packages=[p.id for p in pkgs],
-                    warnings=list(cat.warnings))
-    result.changes = [f"template {t.id} {t.ref}", *_set_packages(path, cfg, pkgs)]
+    result.plugins = [p.id for p in plugins]
+    result.changes = [f"template {t.id} {t.ref}", *_set_plugins(path, cfg, plugins, warnings=result.warnings)]
     # The folder was empty, so it has no repo of its own: always start one, even inside another repo's tree
     # (otherwise the setup would be committed to that outer repo).
     tools.git(["init", "-q", "-b", "main"], path)
@@ -175,21 +218,21 @@ def new(cfg: Config, cat: Catalog, path: Path, template_id: str, package_ids: li
     return result
 
 
-def init(cfg: Config, cat: Catalog, path: Path, template_id: str | None, package_ids: list[str], data: dict) -> Result:
+def init(cfg: Config, cat: Catalog, path: Path, template_id: str | None, plugin_ids: list[str], data: dict) -> Result:
     if not path.is_dir():
         raise AiforgeError(f"{path} isn't a folder: use `aiforge new` to start a project")
     result = Result(path=str(path), action="init", warnings=list(cat.warnings))
-    ids = [p.id for p in cat.packages if p.default]
+    suggested = list(cat.defaults)
     if template_id:
         t = cat.template(template_id)
-        ids = [*t.packages, *ids]
+        suggested = [*t.plugins, *suggested]
         tools.copier_copy(t.git, path, {"project_name": path.name, **data}, t.ref, only_missing=True)
         result.template = f"{t.id} {t.ref}"
         result.changes.append(f"template {t.id} {t.ref} (only files that didn't exist)")
-    pkgs = _resolve(cat, [*ids, *package_ids])
+    plugins = _resolve(cat, plugin_ids, suggested, result.warnings)
     _ensure_project_files(path, path.name)
-    result.packages = [p.id for p in pkgs]
-    result.changes += _set_packages(path, cfg, pkgs)
+    result.plugins = [p.id for p in plugins]
+    result.changes += _set_plugins(path, cfg, plugins, warnings=result.warnings)
     if not tools.is_repo(path):
         tools.git(["init", "-q", "-b", "main"], path)
     _install(path, cfg)
@@ -197,24 +240,24 @@ def init(cfg: Config, cat: Catalog, path: Path, template_id: str | None, package
     return result
 
 
-def add(cfg: Config, cat: Catalog, path: Path, package_ids: list[str]) -> Result:
-    pkgs = _resolve(cat, package_ids)
-    result = Result(path=str(path), action="add", packages=[p.id for p in pkgs], warnings=list(cat.warnings))
+def add(cfg: Config, cat: Catalog, path: Path, plugin_ids: list[str]) -> Result:
+    plugins = _resolve(cat, plugin_ids)
+    result = Result(path=str(path), action="add", plugins=[p.id for p in plugins], warnings=list(cat.warnings))
     _ensure_project_files(path, path.name)
-    result.changes = _set_packages(path, cfg, pkgs)
+    result.changes = _set_plugins(path, cfg, plugins, warnings=result.warnings)
     if not result.changes:
-        result.warnings.append("those packages were already in the project")
+        result.warnings.append("those plugins were already in the project")
     _install(path, cfg)
     result.files = tools.changed_files(path)
     return result
 
 
-def remove(cfg: Config, cat: Catalog, path: Path, package_ids: list[str]) -> Result:
-    pkgs = _resolve(cat, package_ids)
-    result = Result(path=str(path), action="remove", packages=[p.id for p in pkgs], warnings=list(cat.warnings))
-    result.changes = _set_packages(path, cfg, [], pkgs)
+def remove(cfg: Config, cat: Catalog, path: Path, plugin_ids: list[str]) -> Result:
+    plugins = [cat.plugin(i) for i in dict.fromkeys(plugin_ids)]
+    result = Result(path=str(path), action="remove", plugins=[p.id for p in plugins], warnings=list(cat.warnings))
+    result.changes = _set_plugins(path, cfg, [], plugins)
     if not result.changes:
-        result.warnings.append("none of those packages were in the project")
+        result.warnings.append("none of those plugins were in the project")
     _install(path, cfg, prune=True)
     result.files = tools.changed_files(path)
     return result
@@ -224,7 +267,7 @@ def remove(cfg: Config, cat: Catalog, path: Path, package_ids: list[str]) -> Res
 class Status:
     path: str
     template: dict | None
-    packages: list[dict]
+    plugins: list[dict]
     up_to_date: bool
     warnings: list[str]
 
@@ -244,16 +287,17 @@ def status(cat: Catalog, path: Path) -> Status:
                     "outdated": bool(t and commit != t.ref)}
         if not t:
             warnings.append(f"the template {src} isn't in the catalog")
-    packages = []
+    plugins = []
     for d in _deps(_read_apm(path)):
-        url, ref = _dep_url(d), _dep_ref(d)
-        p = cat.package_for_url(url) if url else None
-        packages.append({"id": p.id if p else None, "git": url, "current": ref, "latest": p.ref if p else None,
-                         "outdated": bool(p and ref != p.ref)})
+        url, sub, ref = _dep_url(d), _dep_path(d), _dep_ref(d)
+        p = cat.plugin_for(url, sub) if url else None
+        plugins.append({"id": p.id if p else None, "git": url, "path": sub, "current": ref,
+                        "latest": p.ref if p else None, "outdated": bool(p and ref != p.ref)})
         if not p:
-            warnings.append(f"the package {url} isn't in the catalog")
-    up_to_date = not (template and template["outdated"]) and not any(p["outdated"] for p in packages)
-    return Status(path=str(path), template=template, packages=packages, up_to_date=up_to_date, warnings=warnings)
+            where = f"{url}" + (f" ({sub})" if sub else "")
+            warnings.append(f"{where} isn't a plugin in the catalog's marketplaces, so it isn't updated")
+    up_to_date = not (template and template["outdated"]) and not any(p["outdated"] for p in plugins)
+    return Status(path=str(path), template=template, plugins=plugins, up_to_date=up_to_date, warnings=warnings)
 
 
 def update(cfg: Config, cat: Catalog, path: Path, dry_run: bool = False) -> Result:
@@ -263,9 +307,9 @@ def update(cfg: Config, cat: Catalog, path: Path, dry_run: bool = False) -> Resu
     if t and t["outdated"]:
         result.template = f"{t['id']} {t['latest']}"
         result.changes.append(f"template {t['id']} {t['current']} -> {t['latest']}")
-    stale = [p for p in st.packages if p["outdated"]]
-    result.changes += [f"package {p['id']} {p['current']} -> {p['latest']}" for p in stale]
-    result.packages = [p["id"] for p in stale]
+    stale = [p for p in st.plugins if p["outdated"]]
+    result.changes += [f"plugin {p['id']} {p['current']} -> {p['latest']}" for p in stale]
+    result.plugins = [p["id"] for p in stale]
     if dry_run or not result.changes:
         result.files = tools.changed_files(path)
         return result
@@ -279,18 +323,16 @@ def update(cfg: Config, cat: Catalog, path: Path, dry_run: bool = False) -> Resu
                                    + " (look for <<<<<<< markers)")
     if stale:
         data = _read_apm(path)
-        for d in _deps(data):
-            url = _dep_url(d)
-            p = cat.package_for_url(url) if url else None
-            if p and isinstance(d, dict) and d.get("ref") != p.ref:
-                d["ref"] = p.ref
-        # String entries (`url#ref`) are rewritten as mappings.
         deps = _deps(data)
         for i, d in enumerate(deps):
-            if isinstance(d, str):
-                p = cat.package_for_url(_dep_url(d))
-                if p:
-                    deps[i] = _entry(p, cfg)
+            url = _dep_url(d)
+            p = cat.plugin_for(url, _dep_path(d)) if url else None
+            if p and _dep_ref(d) != p.ref:
+                p = complete(cat, p)
+                deps[i] = _entry(p, cfg)
+                w = _native_warning(p)
+                if w:
+                    result.warnings.append(w)
         _write_apm(path, data)
     _install(path, cfg)
     result.files = tools.changed_files(path)

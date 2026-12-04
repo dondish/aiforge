@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "warehouse": {
+      "type": "http",
+      "url": "https://mcp.internal.example/warehouse",
+      "headers": {"Authorization": "Bearer ${WAREHOUSE_TOKEN}"}
+    }
+  }
+}

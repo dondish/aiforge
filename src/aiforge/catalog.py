@@ -1,8 +1,13 @@
-"""The catalog: which templates and packages exist, and the version of each that projects should have."""
+"""The catalog: the org's templates and marketplaces, and the version (git tag) of each that projects should have.
+
+The plugins themselves are listed by each marketplace's `marketplace.json` (Claude Code's format), read at the
+marketplace's tag: a plugin's version is its marketplace's tag.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -13,6 +18,7 @@ from .config import Config
 from .errors import AiforgeError
 
 CATALOG_FILE = "catalog.yml"
+MARKETPLACE_FILES = (".claude-plugin/marketplace.json", "marketplace.json", ".github/plugin/marketplace.json")
 
 
 @dataclass(frozen=True)
@@ -22,27 +28,54 @@ class Template:
     ref: str
     name: str = ""
     description: str = ""
-    packages: tuple[str, ...] = ()
+    plugins: tuple[str, ...] = ()
+    """Plugin ids (`plugin@marketplace`) the template recommends."""
 
 
 @dataclass(frozen=True)
-class Package:
+class Marketplace:
     id: str
     git: str
     ref: str
-    name: str = ""
+    """The tag projects use: it fixes the version of every plugin in the marketplace."""
     description: str = ""
-    default: bool = False
+
+
+@dataclass(frozen=True)
+class Plugin:
+    name: str
+    marketplace: str
+    git: str
+    """Where APM fetches it: the marketplace's repo, or the plugin's own repo."""
+    path: str | None
+    """The plugin's folder in that repo (None: the repo's root)."""
+    ref: str
+    description: str = ""
+    version: str = ""
+    """The version the marketplace states (informational: `ref` is what's installed)."""
+    category: str = ""
+    has_skills: bool | None = None
+    """Whether it has skills (None: not known until fetched). Without skills, APM can only install a Claude Code
+    plugin as a native plugin, which needs the folder trusted and may not load in git worktrees."""
+    native_manifest: bool = False
+    """It has `.claude-plugin/plugin.json`."""
+
+    @property
+    def id(self) -> str:
+        return f"{self.name}@{self.marketplace}"
 
 
 @dataclass
 class Catalog:
     templates: list[Template]
-    packages: list[Package]
+    marketplaces: list[Marketplace]
+    defaults: tuple[str, ...]
     source: str
+    plugins: list[Plugin] = field(default_factory=list)
     stale: bool = False
     """True when the server couldn't be reached and the cached copy was used."""
     warnings: list[str] = field(default_factory=list)
+    cache: Path | None = None
 
     def template(self, id: str) -> Template:
         for t in self.templates:
@@ -50,15 +83,18 @@ class Catalog:
                 return t
         raise AiforgeError(f"no template {id!r} in the catalog (have: {', '.join(t.id for t in self.templates) or 'none'})")
 
-    def package(self, id: str) -> Package:
-        for p in self.packages:
-            if p.id == id:
-                return p
-        raise AiforgeError(f"no package {id!r} in the catalog (have: {', '.join(p.id for p in self.packages) or 'none'})")
+    def plugin(self, id: str) -> Plugin:
+        name, _, mkt = id.partition("@")
+        found = [p for p in self.plugins if p.name == name and (not mkt or p.marketplace == mkt)]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            raise AiforgeError(f"{id!r} is in more than one marketplace: use one of {', '.join(p.id for p in found)}")
+        raise AiforgeError(f"no plugin {id!r} in the catalog's marketplaces (have: {', '.join(p.id for p in self.plugins) or 'none'})")
 
-    def package_for_url(self, url: str) -> Package | None:
-        for p in self.packages:
-            if same_repo(p.git, url):
+    def plugin_for(self, git: str, path: str | None) -> Plugin | None:
+        for p in self.plugins:
+            if same_repo(p.git, git) and _norm_path(p.path) == _norm_path(path):
                 return p
         return None
 
@@ -72,8 +108,13 @@ class Catalog:
         return {
             "source": self.source,
             "stale": self.stale,
-            "templates": [asdict(t) | {"packages": list(t.packages)} for t in self.templates],
-            "packages": [asdict(p) for p in self.packages],
+            "templates": [asdict(t) | {"plugins": list(t.plugins)} for t in self.templates],
+            "marketplaces": [asdict(m) for m in self.marketplaces],
+            "plugins": [{"id": p.id, "name": p.name, "marketplace": p.marketplace, "description": p.description,
+                         "version": p.version, "category": p.category, "default": p.id in self.defaults}
+                        for p in self.plugins],
+            "defaults": list(self.defaults),
+            "warnings": self.warnings,
         }
 
 
@@ -85,30 +126,62 @@ def same_repo(a: str, b: str) -> bool:
     return norm(a) == norm(b)
 
 
+def _norm_path(p: str | None) -> str:
+    p = (p or "").replace("\\", "/").strip().strip("/")
+    while p.startswith("./"):
+        p = p[2:]
+    return "" if p == "." else p
+
+
 def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 
-def _fetch(cfg: Config) -> tuple[Path, bool, list[str]]:
-    """Clones or refreshes the catalog repo; on failure falls back to the cached clone."""
-    key = hashlib.sha256(cfg.catalog.encode()).hexdigest()[:12]
-    dest = cfg.home / "catalogs" / key
+def _last_line(r: subprocess.CompletedProcess, fallback: str) -> str:
+    text = (r.stderr or r.stdout or "").strip()
+    return text.splitlines()[-1] if text else fallback
+
+
+def _key(*parts: str) -> str:
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:12]
+
+
+def _fetch_catalog(cfg: Config) -> tuple[Path, bool, list[str]]:
+    """Clones or refreshes the catalog repo (it moves); on failure falls back to the cached clone."""
+    dest = cfg.home / "catalogs" / _key(cfg.catalog)
     ref = cfg.catalog_ref
-    warnings: list[str] = []
     if (dest / ".git").is_dir():
         r = _git(["fetch", "--depth", "1", "origin", ref or "HEAD"], cwd=dest)
         if r.returncode == 0:
             r = _git(["reset", "--hard", "FETCH_HEAD"], cwd=dest)
             if r.returncode == 0:
-                return dest, False, warnings
-        warnings.append(f"couldn't refresh the catalog from {cfg.catalog_url}; using the copy from the last refresh ({r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'git failed'})")
-        return dest, True, warnings
+                return dest, False, []
+        return dest, True, [f"couldn't refresh the catalog from {cfg.catalog_url}; using the copy from the last "
+                            f"refresh ({_last_line(r, 'git failed')})"]
     dest.parent.mkdir(parents=True, exist_ok=True)
-    args = ["clone", "--depth", "1", *(["--branch", ref] if ref else []), cfg.catalog_url, str(dest)]
-    r = _git(args)
+    r = _git(["clone", "--depth", "1", *(["--branch", ref] if ref else []), cfg.catalog_url, str(dest)])
     if r.returncode != 0:
-        raise AiforgeError(f"couldn't get the catalog from {cfg.catalog_url}: {r.stderr.strip() or 'git clone failed'}")
-    return dest, False, warnings
+        raise AiforgeError(f"couldn't get the catalog from {cfg.catalog_url}: {_last_line(r, 'git clone failed')}")
+    return dest, False, []
+
+
+def fetch_at(home: Path, url: str, ref: str) -> Path:
+    """A checkout of `url` at `ref` (a tag or commit: they don't move, so a cached one is reused as it is)."""
+    dest = home / "repos" / _key(url, ref)
+    if (dest / ".aiforge-complete").is_file():
+        return dest
+    if dest.exists():
+        import shutil
+
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True)
+    steps = [["init", "-q"], ["fetch", "-q", "--depth", "1", url, ref], ["checkout", "-q", "FETCH_HEAD"]]
+    for step in steps:
+        r = _git(step, cwd=dest)
+        if r.returncode != 0:
+            raise AiforgeError(f"couldn't get {url} at {ref}: {_last_line(r, 'git failed')}")
+    (dest / ".aiforge-complete").write_text(ref, encoding="utf-8")
+    return dest
 
 
 def _str(entry: dict, key: str, where: str, required: bool = True) -> str:
@@ -120,52 +193,154 @@ def _str(entry: dict, key: str, where: str, required: bool = True) -> str:
     return value.strip()
 
 
+def _ids(value: object, where: str) -> tuple[str, ...]:
+    value = value or []
+    if not isinstance(value, list) or not all(isinstance(x, str) and "@" in x for x in value):
+        raise AiforgeError(f"{where} must be a list of plugin ids (`plugin@marketplace`)")
+    return tuple(value)
+
+
 def parse(text: str, source: str) -> Catalog:
     data = yaml.safe_load(text) or {}
     if not isinstance(data, dict):
         raise AiforgeError(f"{source}: the catalog must be a mapping")
     if data.get("version", 1) != 1:
         raise AiforgeError(f"{source}: catalog version {data.get('version')!r} isn't supported (this aiforge reads version 1)")
-    templates, packages = [], []
-    seen: set[str] = set()
+    templates, marketplaces = [], []
+    for i, e in enumerate(data.get("marketplaces") or []):
+        where = f"{source}: marketplaces[{i}]"
+        if not isinstance(e, dict):
+            raise AiforgeError(f"{where} must be a mapping")
+        m = Marketplace(id=_str(e, "id", where), git=_str(e, "git", where), ref=_str(e, "ref", where),
+                        description=_str(e, "description", where, False))
+        if any(x.id == m.id for x in marketplaces):
+            raise AiforgeError(f"{where}: marketplace id {m.id!r} is listed twice")
+        marketplaces.append(m)
     for i, e in enumerate(data.get("templates") or []):
         where = f"{source}: templates[{i}]"
         if not isinstance(e, dict):
             raise AiforgeError(f"{where} must be a mapping")
-        pk = e.get("packages") or []
-        if not isinstance(pk, list) or not all(isinstance(x, str) for x in pk):
-            raise AiforgeError(f"{where}: `packages` must be a list of package ids")
         t = Template(id=_str(e, "id", where), git=_str(e, "git", where), ref=_str(e, "ref", where),
-                     name=_str(e, "name", where, False), description=_str(e, "description", where, False), packages=tuple(pk))
-        if ("t:" + t.id) in seen:
+                     name=_str(e, "name", where, False), description=_str(e, "description", where, False),
+                     plugins=_ids(e.get("plugins"), f"{where}: `plugins`"))
+        if any(x.id == t.id for x in templates):
             raise AiforgeError(f"{where}: template id {t.id!r} is listed twice")
-        seen.add("t:" + t.id)
         templates.append(t)
-    for i, e in enumerate(data.get("packages") or []):
-        where = f"{source}: packages[{i}]"
-        if not isinstance(e, dict):
-            raise AiforgeError(f"{where} must be a mapping")
-        p = Package(id=_str(e, "id", where), git=_str(e, "git", where), ref=_str(e, "ref", where),
-                    name=_str(e, "name", where, False), description=_str(e, "description", where, False),
-                    default=bool(e.get("default", False)))
-        if ("p:" + p.id) in seen:
-            raise AiforgeError(f"{where}: package id {p.id!r} is listed twice")
-        seen.add("p:" + p.id)
-        packages.append(p)
-    ids = {p.id for p in packages}
-    for t in templates:
-        missing = [x for x in t.packages if x not in ids]
-        if missing:
-            raise AiforgeError(f"{source}: template {t.id!r} recommends unknown package(s): {', '.join(missing)}")
-    return Catalog(templates=templates, packages=packages, source=source)
+    defaults = _ids(data.get("defaults"), f"{source}: `defaults`")
+    known = {m.id for m in marketplaces}
+    for where, ids in [("defaults", defaults), *((f"template {t.id!r}", t.plugins) for t in templates)]:
+        unknown = sorted({i.partition("@")[2] for i in ids} - known)
+        if unknown:
+            raise AiforgeError(f"{source}: {where} names unknown marketplace(s): {', '.join(unknown)}")
+    return Catalog(templates=templates, marketplaces=marketplaces, defaults=defaults, source=source)
+
+
+def _has_skills(root: Path, manifest: dict) -> bool:
+    if manifest.get("skills"):
+        return True
+    for d in (root / "skills", root / ".apm" / "skills"):
+        if d.is_dir() and any((s / "SKILL.md").is_file() for s in d.iterdir() if s.is_dir()):
+            return True
+    return (root / "SKILL.md").is_file()
+
+
+def describe_folder(root: Path) -> tuple[bool, bool]:
+    """(has skills, has a Claude Code plugin manifest) for a plugin's folder."""
+    manifest_file = root / ".claude-plugin" / "plugin.json"
+    manifest: dict = {}
+    if manifest_file.is_file():
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8")) or {}
+        except (OSError, ValueError):
+            manifest = {}
+    return _has_skills(root, manifest if isinstance(manifest, dict) else {}), manifest_file.is_file()
+
+
+def _plugin(m: Marketplace, root: Path, entry: dict, plugin_root: str) -> Plugin | str:
+    """The plugin an entry of `marketplace.json` describes, or why it can't be installed."""
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return "an entry without a name"
+    common = {"name": name.strip(), "marketplace": m.id, "description": str(entry.get("description") or ""),
+              "version": str(entry.get("version") or ""), "category": str(entry.get("category") or "")}
+    src = entry.get("source")
+    if isinstance(src, str):
+        rel = _norm_path(src if src.startswith(".") else f"{plugin_root}/{src}")
+        folder = root / rel if rel else root
+        if not folder.is_dir():
+            return f"{name}: its folder {src!r} isn't in the marketplace repo"
+        skills, native = describe_folder(folder)
+        return Plugin(git=m.git, path=rel or None, ref=m.ref, has_skills=skills, native_manifest=native, **common)
+    if isinstance(src, dict):
+        kind = src.get("source")
+        if kind == "github" and isinstance(src.get("repo"), str):
+            url = f"https://github.com/{src['repo']}.git"
+        elif kind in ("url", "git-subdir", "git") and isinstance(src.get("url"), str):
+            url = src["url"]
+        else:
+            return f"{name}: source {kind!r} isn't supported (use a folder in the marketplace or a git repo)"
+        ref = src.get("sha") or src.get("ref")
+        if not isinstance(ref, str) or not ref.strip():
+            return f"{name}: its source has no `ref` or `sha`, so its version isn't fixed"
+        path = _norm_path(src.get("path")) or None
+        return Plugin(git=url, path=path, ref=ref.strip(), **common)
+    return f"{name}: no `source`"
+
+
+def _read_marketplace(m: Marketplace, root: Path) -> tuple[list[Plugin], list[str]]:
+    file = next((root / f for f in MARKETPLACE_FILES if (root / f).is_file()), None)
+    if not file:
+        return [], [f"marketplace {m.id!r} ({m.git} at {m.ref}) has no {MARKETPLACE_FILES[0]}"]
+    try:
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except ValueError as e:
+        return [], [f"marketplace {m.id!r}: {file.name} isn't valid JSON ({e})"]
+    plugin_root = _norm_path(((data.get("metadata") or {}).get("pluginRoot")) if isinstance(data, dict) else "")
+    plugins, warnings = [], []
+    for entry in (data.get("plugins") or []) if isinstance(data, dict) else []:
+        p = _plugin(m, root, entry, plugin_root) if isinstance(entry, dict) else "an entry that isn't an object"
+        if isinstance(p, str):
+            warnings.append(f"marketplace {m.id!r}: skipped {p}")
+        elif any(x.name == p.name for x in plugins):
+            warnings.append(f"marketplace {m.id!r}: {p.name} is listed twice; using the first")
+        else:
+            plugins.append(p)
+    return plugins, warnings
 
 
 def load(cfg: Config) -> Catalog:
-    dest, stale, warnings = _fetch(cfg)
+    dest, stale, warnings = _fetch_catalog(cfg)
     file = dest / CATALOG_FILE
     if not file.is_file():
         raise AiforgeError(f"the catalog repo {cfg.catalog_url} has no {CATALOG_FILE} at its root")
     cat = parse(file.read_text(encoding="utf-8"), cfg.catalog)
     cat.stale = stale
+    cat.cache = cfg.home
     cat.warnings.extend(warnings)
+    for m in cat.marketplaces:
+        try:
+            root = fetch_at(cfg.home, m.git, m.ref)
+        except AiforgeError as e:
+            cat.warnings.append(f"marketplace {m.id!r} is unavailable: {e}")
+            continue
+        plugins, w = _read_marketplace(m, root)
+        cat.plugins.extend(plugins)
+        cat.warnings.extend(w)
+    ids = {p.id for p in cat.plugins}
+    named = [*cat.defaults, *(i for t in cat.templates for i in t.plugins)]
+    missing = sorted({i for i in named if i not in ids and i.partition("@")[2] in {m.id for m in cat.marketplaces}})
+    if missing:
+        cat.warnings.append(f"the catalog names plugins its marketplaces don't have: {', '.join(missing)}")
     return cat
+
+
+def complete(cat: Catalog, plugin: Plugin) -> Plugin:
+    """Fills in `has_skills` for a plugin from its own repo (fetched at its ref)."""
+    if plugin.has_skills is not None or cat.cache is None:
+        return plugin
+    root = fetch_at(cat.cache, plugin.git, plugin.ref)
+    folder = root / plugin.path if plugin.path else root
+    skills, native = describe_folder(folder)
+    from dataclasses import replace
+
+    return replace(plugin, has_skills=skills, native_manifest=native)

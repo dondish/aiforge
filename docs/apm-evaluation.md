@@ -69,4 +69,15 @@ for GitLab, with the internet blocked through a dead proxy.
   `mcp.servers` when that object already exists. Seed new projects' `opencode.json` with `{"mcp": {"servers": {}}}`
   if our opencode is 2.x.
 - Over real HTTPS GitLab with a token, nested groups (`ai/packages/org-basics`), and `apm update` with a range.
-- Claude Code plugins / marketplaces: APM can also install packages that are Claude Code plugins; not tested.
+- ~~Claude Code plugins / marketplaces~~: tested, see below.
+
+## Claude Code plugins and marketplaces (tested offline, APM 0.39.4)
+
+| Check | Result |
+|---|---|
+| Reads Claude Code's `.claude-plugin/marketplace.json` | Yes (also `marketplace.json`, `.github/plugin/marketplace.json`). A project's `apm.yml` can declare `marketplaces:` and depend on `{name, marketplace, version}`. |
+| A marketplace dependency, for Claude Code | Registered as a Claude Code plugin: copied to `.agents/plugins/`, enabled in `.claude/settings.json`; needs the folder trusted first, and APM warns it may not load in git worktrees. opencode gets files. |
+| `http://` marketplace | Refused ("Use HTTPS"); local folders and SSH work. |
+| A plugin as a git dependency on its folder, `skills: ['*']` | Everything as files for both harnesses: skills, agents, commands, MCP servers (`.mcp.json`, `opencode.json`), hooks (`.claude/settings.json`). Works over `http://` with `allow_insecure`. This is what aiforge uses. |
+| The same with a plugin that has no skills | `skills: ['*']` fails ("matched no available skills"); without it, a Claude Code plugin again. An `apm.yml` in the plugin doesn't change that. |
+| `.apm/instructions/` inside a Claude Code plugin | Picked up: in `AGENTS.md` after `apm compile`. |

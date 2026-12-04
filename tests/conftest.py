@@ -55,9 +55,9 @@ class Forge:
     def set_catalog(self, refs: dict[str, str]) -> None:
         """Publishes the example catalog, its URLs pointing at this server and the given refs."""
         data = yaml.safe_load((EXAMPLES / "catalog" / "catalog.yml").read_text())
-        for entry in [*data["templates"], *data["packages"]]:
-            kind = "templates" if entry in data["templates"] else "packages"
-            entry["git"] = self.server.url(f"ai/{kind}/{entry['id']}")
+        for entry in [*data["templates"], *data["marketplaces"]]:
+            kind = "templates" if entry in data["templates"] else None
+            entry["git"] = self.server.url(f"ai/templates/{entry['id']}" if kind else "ai/marketplace")
             entry["ref"] = refs.get(entry["id"], entry["ref"])
         src = self.tmp / "catalog-src"
         src.mkdir(exist_ok=True)
@@ -96,8 +96,7 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captur
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     f.publish("ai/templates/basic", EXAMPLES / "templates" / "basic", "v1.0.0")
-    f.publish("ai/packages/org-basics", EXAMPLES / "packages" / "org-basics", "v1.0.0")
-    f.publish("ai/packages/data-tools", EXAMPLES / "packages" / "data-tools", "v1.0.0")
+    f.publish("ai/marketplace", EXAMPLES / "marketplace", "v1.0.0")
     f.set_catalog({})
     monkeypatch.setenv("AIFORGE_CATALOG", server.url("ai/catalog"))
     yield f

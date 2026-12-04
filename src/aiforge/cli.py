@@ -40,11 +40,14 @@ def _print_catalog(cat: catalog.Catalog) -> None:
     print(f"Catalog: {cat.source}" + (" (cached copy: the server couldn't be reached)" if cat.stale else ""))
     print("\nTemplates:")
     for t in cat.templates:
-        rec = f" (recommends: {', '.join(t.packages)})" if t.packages else ""
-        print(f"  {t.id:<20} {t.ref:<10} {t.description or t.name}{rec}")
-    print("\nPackages:")
-    for p in cat.packages:
-        print(f"  {p.id:<20} {p.ref:<10} {p.description or p.name}{' [default]' if p.default else ''}")
+        rec = f" (recommends: {', '.join(t.plugins)})" if t.plugins else ""
+        print(f"  {t.id:<24} {t.ref:<10} {t.description or t.name}{rec}")
+    for m in cat.marketplaces:
+        print(f"\nMarketplace {m.id} at {m.ref}" + (f": {m.description}" if m.description else ""))
+        for p in (x for x in cat.plugins if x.marketplace == m.id):
+            print(f"  {p.id:<24} {p.description}{' [default]' if p.id in cat.defaults else ''}")
+    for w in cat.warnings:
+        print(f"\nwarning: {w}")
 
 
 def _print_status(s: project.Status) -> None:
@@ -52,8 +55,8 @@ def _print_status(s: project.Status) -> None:
     if s.template:
         t = s.template
         print(f"  template {t['id'] or t['source']}: {t['current']}" + (f" -> {t['latest']} available" if t["outdated"] else " (current)"))
-    for p in s.packages:
-        print(f"  package {p['id'] or p['git']}: {p['current']}" + (f" -> {p['latest']} available" if p["outdated"] else " (current)" if p["id"] else ""))
+    for p in s.plugins:
+        print(f"  plugin {p['id'] or p['git']}: {p['current']}" + (f" -> {p['latest']} available" if p["outdated"] else " (current)" if p["id"] else ""))
     print("  up to date" if s.up_to_date else "  updates available: run `aiforge update`")
     for w in s.warnings:
         print(f"  warning: {w}")
@@ -88,27 +91,27 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="print the result as JSON")
         return p
 
-    with_json(sub.add_parser("catalog", help="list the templates and packages"))
+    with_json(sub.add_parser("catalog", help="list the templates, marketplaces and plugins"))
 
     p = with_json(sub.add_parser("new", help="create a project from a template"))
     p.add_argument("path")
     p.add_argument("--template", "-t", required=True)
-    p.add_argument("--package", "-p", action="append", default=[], help="a package to add (repeatable)")
+    p.add_argument("--plugin", "-p", action="append", default=[], help="a plugin to add, plugin@marketplace (repeatable)")
     p.add_argument("--data", "-d", action="append", default=[], help="a template answer, KEY=VALUE (repeatable)")
     p.add_argument("--no-commit", action="store_true", help="leave the files uncommitted")
 
     p = with_json(sub.add_parser("init", help="set up an existing folder or repo"))
     p.add_argument("path", nargs="?", default=".")
     p.add_argument("--template", "-t")
-    p.add_argument("--package", "-p", action="append", default=[])
+    p.add_argument("--plugin", "-p", action="append", default=[])
     p.add_argument("--data", "-d", action="append", default=[])
 
-    for name, helptext in (("add", "add packages to the project"), ("remove", "remove packages from the project")):
+    for name, helptext in (("add", "add plugins to the project"), ("remove", "remove plugins from the project")):
         p = with_json(sub.add_parser(name, help=helptext))
-        p.add_argument("packages", nargs="+")
+        p.add_argument("plugins", nargs="+", help="plugin@marketplace (or the name alone if only one marketplace has it)")
         p.add_argument("--path", default=".")
 
-    p = with_json(sub.add_parser("update", help="bring the template and packages to the catalog's versions"))
+    p = with_json(sub.add_parser("update", help="bring the template and plugins to the catalog's versions"))
     p.add_argument("--path", default=".")
     p.add_argument("--dry-run", action="store_true")
 
@@ -140,14 +143,14 @@ def run(argv: list[str]) -> int:
         out(cat, _print_catalog)
         return 0
     if args.cmd == "new":
-        r = project.new(cfg, cat, Path(args.path).resolve(), args.template, args.package, _data(args.data),
+        r = project.new(cfg, cat, Path(args.path).resolve(), args.template, args.plugin, _data(args.data),
                         commit=not args.no_commit)
     elif args.cmd == "init":
-        r = project.init(cfg, cat, Path(args.path).resolve(), args.template, args.package, _data(args.data))
+        r = project.init(cfg, cat, Path(args.path).resolve(), args.template, args.plugin, _data(args.data))
     elif args.cmd == "add":
-        r = project.add(cfg, cat, Path(args.path).resolve(), args.packages)
+        r = project.add(cfg, cat, Path(args.path).resolve(), args.plugins)
     elif args.cmd == "remove":
-        r = project.remove(cfg, cat, Path(args.path).resolve(), args.packages)
+        r = project.remove(cfg, cat, Path(args.path).resolve(), args.plugins)
     elif args.cmd == "update":
         r = project.update(cfg, cat, Path(args.path).resolve(), dry_run=args.dry_run)
     elif args.cmd == "status":

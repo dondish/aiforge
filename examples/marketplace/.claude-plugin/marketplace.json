@@ -1,0 +1,28 @@
+{
+  "name": "org",
+  "owner": {"name": "AI team"},
+  "metadata": {"description": "The org's plugins for Claude Code and opencode."},
+  "plugins": [
+    {
+      "name": "org-basics",
+      "source": "./plugins/org-basics",
+      "description": "Org coding standards, a reviewer agent, a review command.",
+      "version": "1.0.0",
+      "category": "basics"
+    },
+    {
+      "name": "data-tools",
+      "source": "./plugins/data-tools",
+      "description": "Querying the org's data warehouse (MCP server and a skill).",
+      "version": "1.0.0",
+      "category": "data"
+    },
+    {
+      "name": "release-checks",
+      "source": "./plugins/release-checks",
+      "description": "A release agent and a hook that runs the checks after edits (no skills: see the README).",
+      "version": "1.0.0",
+      "category": "release"
+    }
+  ]
+}
