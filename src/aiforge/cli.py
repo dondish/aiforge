@@ -43,11 +43,34 @@ def _print_catalog(cat: catalog.Catalog) -> None:
         rec = f" (recommends: {', '.join(t.plugins)})" if t.plugins else ""
         print(f"  {t.id:<24} {t.ref:<10} {t.description or t.name}{rec}")
     for m in cat.marketplaces:
-        print(f"\nMarketplace {m.id} at {m.ref}" + (f": {m.description}" if m.description else ""))
-        for p in (x for x in cat.plugins if x.marketplace == m.id):
-            print(f"  {p.id:<24} {p.description}{' [default]' if p.id in cat.defaults else ''}")
+        plugins = [x for x in cat.plugins if x.marketplace == m.id]
+        if m.local and not plugins:
+            continue
+        where = f"Claude Code's marketplace {m.id} (this machine), at {m.ref[:12] or '?'}" if m.local else \
+            f"Marketplace {m.id} at {m.ref}" + (f": {m.description}" if m.description else "")
+        print(f"\n{where}")
+        for p in plugins:
+            desc = p.description if len(p.description) <= 100 else p.description[:97] + "..."
+            print(f"  {p.id:<24} {desc}{' [default]' if p.id in cat.defaults else ''}")
     for w in cat.warnings:
         print(f"\nwarning: {w}")
+
+
+def _filter(cat: catalog.Catalog, search: str | None, local: bool) -> catalog.Catalog:
+    """Only the plugins matching `search` (words in the id, description or category), and no local ones if not
+    `local`."""
+    words = (search or "").lower().split()
+
+    def keep(p: catalog.Plugin) -> bool:
+        if p.local and not local:
+            return False
+        text = f"{p.id} {p.description} {p.category}".lower()
+        return all(w in text for w in words)
+
+    cat.plugins = [p for p in cat.plugins if keep(p)]
+    if not local:
+        cat.marketplaces = [m for m in cat.marketplaces if not m.local]
+    return cat
 
 
 def _print_status(s: project.Status) -> None:
@@ -63,7 +86,7 @@ def _print_status(s: project.Status) -> None:
 
 
 def _skills_dir() -> Path:
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "skills"
+    return config.claude_dir() / "skills"
 
 
 def install_skill() -> list[str]:
@@ -91,7 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--json", action="store_true", help="print the result as JSON")
         return p
 
-    with_json(sub.add_parser("catalog", help="list the templates, marketplaces and plugins"))
+    p = with_json(sub.add_parser("catalog", help="list the templates, marketplaces and plugins"))
+    p.add_argument("--search", "-s", help="only plugins whose id, description or category has all these words")
+    p.add_argument("--no-local", action="store_true",
+                   help="leave out the marketplaces Claude Code has on this machine")
 
     p = with_json(sub.add_parser("new", help="create a project from a template"))
     p.add_argument("path")
@@ -140,7 +166,7 @@ def run(argv: list[str]) -> int:
     cfg = config.load()
     cat = catalog.load(cfg)
     if args.cmd == "catalog":
-        out(cat, _print_catalog)
+        out(_filter(cat, args.search, not args.no_local), _print_catalog)
         return 0
     if args.cmd == "new":
         r = project.new(cfg, cat, Path(args.path).resolve(), args.template, args.plugin, _data(args.data),
@@ -164,6 +190,9 @@ def run(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    for stream in (sys.stdout, sys.stderr):  # descriptions aren't always ASCII; Windows consoles default to cp1252
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         sys.exit(run(sys.argv[1:] if argv is None else argv))
     except AiforgeError as e:

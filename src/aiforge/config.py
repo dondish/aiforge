@@ -28,6 +28,9 @@ class Config:
     """aiforge's cache (the catalog clone)."""
     allow_insecure: bool
     """Allow plain-http git URLs (tests, or a GitLab without TLS)."""
+    local_marketplaces: bool = True
+    """Also offer the plugins of the marketplaces Claude Code has on this machine."""
+    claude_dir: Path = Path.home() / ".claude"
 
     @property
     def catalog_url(self) -> str:
@@ -53,8 +56,16 @@ def load() -> Config:
         )
     home = Path(os.environ.get("AIFORGE_HOME") or file.get("home") or Path.home() / ".cache" / "aiforge")
     insecure = os.environ.get("AIFORGE_ALLOW_INSECURE")
+    local = os.environ.get("AIFORGE_LOCAL_MARKETPLACES")
     return Config(
         catalog=str(catalog),
         home=home,
         allow_insecure=_truthy(insecure) if insecure is not None else _truthy(file.get("allow_insecure", False)),
+        local_marketplaces=_truthy(local) if local is not None else _truthy(file.get("local_marketplaces", True)),
+        claude_dir=claude_dir(),
     )
+
+
+def claude_dir() -> Path:
+    """Claude Code's configuration folder."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")

@@ -11,9 +11,13 @@ result; show the person the parts that matter in plain words.
 
 ## Starting a new project
 
-1. **Read the catalog:** `aiforge catalog --json`. It lists templates (with the plugins each recommends),
-   marketplaces, and their plugins, named `plugin@marketplace` (`default: true` ones go into every project). If
-   `stale` is true, say the catalog couldn't be refreshed and may be out of date; mention any `warnings`.
+1. **Read the catalog:** `aiforge catalog --no-local --json`. It lists templates (with the plugins each recommends),
+   the org's marketplaces, and their plugins, named `plugin@marketplace` (`default: true` ones go into every
+   project). If `stale` is true, say the catalog couldn't be refreshed and may be out of date; mention any
+   `warnings`. When the person needs something the org's plugins don't cover, search all marketplaces, including the
+   ones their Claude Code has on this machine: `aiforge catalog --search "<words>" --json`. Plugins with
+   `local: true` come from those: say so when you propose one, since aiforge can't keep it up to date for the team and
+   teammates need access to its git repo.
 2. **Talk first.** Ask what the project is for, what data or systems it works with, and which tools the person
    expects to need, until the right template and plugins are clear. One or two questions at a time. Don't list the
    whole catalog unless asked.

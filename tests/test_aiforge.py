@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -247,3 +248,46 @@ def test_reading_a_marketplace(tmp_path: Path):
     assert got == {"a": ("https://h/m.git", "plugins/a", "v1", True), "b": ("https://h/m.git", "b", "v1", False),
                    "ext": ("https://h/x/y.git", "p/q", "v2", None)}
     assert len(warnings) == 3 and any("version isn't fixed" in w for w in warnings)
+
+
+def test_claude_codes_own_marketplaces_are_offered_too(forge: Forge):
+    # A marketplace Claude Code cloned with git (a team's), and one it downloaded as files (like the official one).
+    url = forge.publish("ai/team-marketplace", EXAMPLES / "marketplace", "v1.0.0")
+    plugins = forge.tmp / "claude" / "plugins"
+    team = plugins / "marketplaces" / "team"
+    team.parent.mkdir(parents=True)
+    git(["clone", "-q", url, str(team)], forge.tmp)
+    commit = git(["rev-parse", "HEAD"], team).strip()
+    files = plugins / "marketplaces" / "files"
+    shutil.copytree(EXAMPLES / "marketplace", files)
+    (files / ".gcs-sha").write_text("a" * 40)
+    (plugins / "known_marketplaces.json").write_text(json.dumps({
+        "team": {"source": {"source": "git", "url": url}, "installLocation": str(team)},
+        "files": {"source": {"source": "github", "repo": "acme/plugins"}, "installLocation": str(files)},
+        "org": {"source": {"source": "git", "url": url}, "installLocation": str(team)},
+        "gone": {"source": {"source": "github", "repo": "x/y"}, "installLocation": str(plugins / "nope")},
+    }))
+    code, cat = forge.run("catalog", "--json")
+    assert code == 0
+    by_id = {p["id"]: p for p in cat["plugins"]}
+    assert by_id["data-tools@team"]["local"] and not by_id["data-tools@org"]["local"]
+    assert "hello" not in by_id
+    files_mkt = next(m for m in cat["marketplaces"] if m["id"] == "files")
+    assert files_mkt["git"] == "https://github.com/acme/plugins.git" and files_mkt["ref"] == "a" * 40
+    assert any("same name as one in the catalog" in w for w in cat["warnings"])
+    assert any("isn't downloaded" in w for w in cat["warnings"])
+    code, only_org = forge.run("catalog", "--no-local", "--json")
+    assert [m["id"] for m in only_org["marketplaces"]] == ["org"]
+    code, found = forge.run("catalog", "--search", "warehouse", "--json")
+    assert sorted(p["id"] for p in found["plugins"]) == ["data-tools@files", "data-tools@org", "data-tools@team"]
+
+    # A team plugin goes into a project from the team's git repo, at the commit Claude Code has.
+    path = make(forge, "--plugin", "data-tools@team")
+    dep = yaml.safe_load(read(path / "apm.yml"))["dependencies"]["apm"][1]
+    assert (dep["path"], dep["ref"]) == ("plugins/data-tools", commit) and catalog.same_repo(dep["git"], url)
+    assert (path / ".claude/skills/query-data/SKILL.md").is_file()
+
+
+def test_credentials_in_a_remote_url_are_not_written_into_projects():
+    assert catalog._without_credentials("https://me:glpat-123@gitlab.internal/a/b.git") == "https://gitlab.internal/a/b.git"
+    assert catalog._without_credentials("git@gitlab.internal:a/b.git") == "git@gitlab.internal:a/b.git"

@@ -50,6 +50,23 @@ A marketplace is a Claude Code marketplace repo, so Claude Code users can also a
   `ref` the entry gives. An entry without one is skipped with a warning: its version wouldn't be fixed.
 - Other sources (npm and so on) are skipped with a warning.
 
+### Claude Code's own marketplaces
+
+aiforge also offers the plugins of the marketplaces Claude Code has on the machine
+(`~/.claude/plugins/known_marketplaces.json`, `CLAUDE_CONFIG_DIR` respected), marked `local`. Turn it off with
+`local_marketplaces: false` in `~/.config/aiforge/config.yml` or `AIFORGE_LOCAL_MARKETPLACES=0`.
+
+- **Where from:** the marketplace's git repo and the commit Claude Code downloaded: the folder's `origin` and `HEAD`
+  when it's a git clone (a folder with uncommitted changes is refused), or the source's GitHub repo and `.gcs-sha`
+  when Claude Code downloaded files. Plugins with their own git source work as for the catalog's marketplaces;
+  anything that can't be installed from git is left out quietly.
+- **Credentials** in a remote URL (`https://user:token@…`) are dropped before anything is written into a project.
+- **A name clash** with a catalog marketplace: the catalog's wins.
+- **Updates:** `aiforge status` and `update` follow the commit Claude Code has on the machine running them; on a
+  machine without that marketplace, aiforge warns it can't update the plugin (it still installs: `apm.yml` has the git
+  URL and commit).
+- `aiforge catalog --search WORDS` finds plugins across all of them; `--no-local` lists only the catalog's.
+
 ### How a plugin gets into a project
 
 aiforge adds it to `apm.yml` as a git dependency on its folder, with every skill selected:
@@ -86,7 +103,7 @@ server can't be reached, the cached copy is used with a warning. Marketplaces ar
 
 | Command | Does |
 |---|---|
-| `aiforge catalog [--json]` | Lists templates, marketplaces and their plugins |
+| `aiforge catalog [--search WORDS] [--no-local] [--json]` | Lists templates, marketplaces and their plugins, including Claude Code's own marketplaces on this machine |
 | `aiforge new PATH --template ID [--plugin P@M…] [--data KEY=VALUE…]` | Copier copy (at the catalog's ref) → `apm.yml` with the template's recommended, the default and the chosen plugins → `apm install` + `apm compile` → its own `git init` and a first commit |
 | `aiforge init [--template ID] [--plugin P@M…]` | Same for an existing repo: the template only adds files that don't exist yet; nothing is committed |
 | `aiforge add P@M…` / `aiforge remove P@M…` | Adds or removes plugins, reinstalls, recompiles (the name alone works when one marketplace has it) |

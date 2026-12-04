@@ -44,6 +44,7 @@ uv run pytest
 - **Marketplaces:** Claude Code plugin marketplaces in GitLab repos. [APM](https://github.com/microsoft/apm) installs
   their plugins into each project as files for both harnesses, pinned in `apm.lock.yaml`. A marketplace's tag is the
   version of all its plugins. See [examples/marketplace](examples/marketplace/README.md) for the rules.
+  The marketplaces your own Claude Code has are offered too (`aiforge catalog --search …`).
 - **The `aiforge` skill:** talks with the person first, proposes a template and plugins from the catalog, and
   once they agree creates the project (and its GitLab repo). Run inside an existing repo, it adds or updates the setup.
 - **Keeping projects current:** a scheduled CI job runs the template and plugin updates and opens a merge request.

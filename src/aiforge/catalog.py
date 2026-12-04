@@ -2,12 +2,16 @@
 
 The plugins themselves are listed by each marketplace's `marketplace.json` (Claude Code's format), read at the
 marketplace's tag: a plugin's version is its marketplace's tag.
+
+The marketplaces Claude Code has on this machine (`~/.claude/plugins/known_marketplaces.json`) are offered too,
+marked `local`: their plugins are installed from git at the commit Claude Code downloaded.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -39,6 +43,8 @@ class Marketplace:
     ref: str
     """The tag projects use: it fixes the version of every plugin in the marketplace."""
     description: str = ""
+    local: bool = False
+    """Registered in Claude Code on this machine, not in the org catalog: `ref` is the commit Claude Code has."""
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,7 @@ class Plugin:
     version: str = ""
     """The version the marketplace states (informational: `ref` is what's installed)."""
     category: str = ""
+    local: bool = False
     has_skills: bool | None = None
     """Whether it has skills (None: not known until fetched). Without skills, APM can only install a Claude Code
     plugin as a native plugin, which needs the folder trusted and may not load in git worktrees."""
@@ -111,7 +118,8 @@ class Catalog:
             "templates": [asdict(t) | {"plugins": list(t.plugins)} for t in self.templates],
             "marketplaces": [asdict(m) for m in self.marketplaces],
             "plugins": [{"id": p.id, "name": p.name, "marketplace": p.marketplace, "description": p.description,
-                         "version": p.version, "category": p.category, "default": p.id in self.defaults}
+                         "version": p.version, "category": p.category, "default": p.id in self.defaults,
+                         "local": p.local}
                         for p in self.plugins],
             "defaults": list(self.defaults),
             "warnings": self.warnings,
@@ -263,8 +271,11 @@ def _plugin(m: Marketplace, root: Path, entry: dict, plugin_root: str) -> Plugin
         return "an entry without a name"
     common = {"name": name.strip(), "marketplace": m.id, "description": str(entry.get("description") or ""),
               "version": str(entry.get("version") or ""), "category": str(entry.get("category") or "")}
+    common["local"] = m.local
     src = entry.get("source")
     if isinstance(src, str):
+        if not m.git or not m.ref:
+            return f"{name}: the marketplace's own git repo or commit isn't known, so it can't be installed from git"
         rel = _norm_path(src if src.startswith(".") else f"{plugin_root}/{src}")
         folder = root / rel if rel else root
         if not folder.is_dir():
@@ -308,6 +319,73 @@ def _read_marketplace(m: Marketplace, root: Path) -> tuple[list[Plugin], list[st
     return plugins, warnings
 
 
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _without_credentials(url: str) -> str:
+    """Drops `user:token@` from an https URL, so it isn't written into a project."""
+    return re.sub(r"^(https?://)[^/@]+@", r"\1", url)
+
+
+def _local_origin(location: Path, source: dict) -> tuple[str, str, str | None]:
+    """(git URL, commit, why not) for a marketplace Claude Code downloaded to `location`."""
+    if (location / ".git").exists():
+        url = _git(["remote", "get-url", "origin"], cwd=location)
+        head = _git(["rev-parse", "HEAD"], cwd=location)
+        if url.returncode != 0 or head.returncode != 0:
+            return "", "", "its folder is a git repo without an `origin` remote"
+        if _git(["status", "--porcelain", "--untracked-files=no"], cwd=location).stdout.strip():
+            return "", "", "its folder has uncommitted changes, which teammates couldn't get"
+        return _without_credentials(url.stdout.strip()), head.stdout.strip(), None
+    kind = source.get("source")
+    if kind == "github" and isinstance(source.get("repo"), str):
+        url = f"https://github.com/{source['repo']}.git"
+    elif kind == "git" and isinstance(source.get("url"), str):
+        url = _without_credentials(source["url"])
+    else:
+        return "", "", None
+    marker = location / ".gcs-sha"
+    sha = marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
+    if _SHA.match(sha):
+        return url, sha, None
+    if isinstance(source.get("sha"), str) and _SHA.match(source["sha"]):
+        return url, source["sha"], None
+    return url, "", None
+
+
+def _add_local_marketplaces(cfg: Config, cat: Catalog) -> None:
+    file = cfg.claude_dir / "plugins" / "known_marketplaces.json"
+    if not file.is_file():
+        return
+    try:
+        known = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        cat.warnings.append(f"couldn't read Claude Code's marketplaces ({file}): {e}")
+        return
+    if not isinstance(known, dict):
+        return
+    for name, info in known.items():
+        if not isinstance(info, dict):
+            continue
+        if any(m.id == name for m in cat.marketplaces):
+            cat.warnings.append(f"Claude Code's marketplace {name!r} has the same name as one in the catalog: "
+                                "only the catalog's is offered")
+            continue
+        location = Path(str(info.get("installLocation") or ""))
+        if not location.is_dir():
+            cat.warnings.append(f"Claude Code's marketplace {name!r} isn't downloaded on this machine")
+            continue
+        url, commit, why = _local_origin(location, info.get("source") or {})
+        if why:
+            cat.warnings.append(f"only the plugins with their own git source are offered from Claude Code's "
+                                f"marketplace {name!r}: {why}")
+        m = Marketplace(id=name, git=url, ref=commit, local=True, description="Claude Code's, on this machine")
+        # Plugins that can't be installed from git are left out quietly: it's not the org's marketplace to fix.
+        plugins, _ = _read_marketplace(m, location)
+        cat.marketplaces.append(m)
+        cat.plugins.extend(plugins)
+
+
 def load(cfg: Config) -> Catalog:
     dest, stale, warnings = _fetch_catalog(cfg)
     file = dest / CATALOG_FILE
@@ -326,6 +404,8 @@ def load(cfg: Config) -> Catalog:
         plugins, w = _read_marketplace(m, root)
         cat.plugins.extend(plugins)
         cat.warnings.extend(w)
+    if cfg.local_marketplaces:
+        _add_local_marketplaces(cfg, cat)
     ids = {p.id for p in cat.plugins}
     named = [*cat.defaults, *(i for t in cat.templates for i in t.plugins)]
     missing = sorted({i for i in named if i not in ids and i.partition("@")[2] in {m.id for m in cat.marketplaces}})
